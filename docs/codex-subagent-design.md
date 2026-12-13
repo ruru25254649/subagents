@@ -234,9 +234,37 @@ environment (`MEM_CODEX_HOOKS=1`, the owner's PID, the profile), and the hooks o
 shared daemon hosts run with the daemon's. Several accounts are no problem in themselves: each
 `CODEX_HOME` has its own daemon, and the plugin would use the parent's.
 
-So the plugin keeps the `Stop` hold, which works under every launch. A Codex whose embedded
-app-server listened on a private socket, named to the session's own processes, would let the
-plugin wake any session without holding its turn; that is a patch to Codex, for later.
+So on stock Codex the plugin keeps the `Stop` hold, which works under every launch.
+
+The rewake fork changes Codex where the hook runs instead of where the turns are served.
+Upstream already runs `async: true` command hooks in the background, keeping only their
+`additionalContext` for the next turn. In the fork, an async `Stop` hook of a TUI's session
+that exits with status 2 wakes the agent with its stderr: core starts a turn with it as a hook
+prompt when the thread is idle, and steers it into the running turn when not, the prompt shown
+as a synchronous `Stop` hook's continuation is. That is Claude Code's `asyncRewake`, so the
+plugin's listener is the same one; it runs in the TUI's process, with `mcodex`'s environment,
+for the session's `CODEX_HOME`. Only `SessionSource::Cli` sessions get it, and their hooks see
+`CODEX_HOOK_REWAKE=1`: `codex exec` keeps the hold (nothing would be woken after it exits), and
+so do app-server clients such as the plugin's own subagent workers, which follow only the turns
+they start. The fork's TUI never attaches to the shared daemon (an official build) and never
+looks for official releases. The patch is under 200 lines in Codex's `hooks` and `core` crates,
+about 25 in its TUI and CLI, and an integration test (a TUI session is woken; an exec session is
+not). [codex-rewake](https://github.com/ruru25254649/codex-rewake) keeps it as a patch series on
+the latest stable Codex release: a daily workflow rebases it onto each new release, runs the
+fork's tests, builds Linux (x86-64, arm64) and macOS (Apple silicon) packages in upstream's
+package layout, and publishes them with an installer; a conflict opens an issue instead.
+
+Verified live with plugin 0.10.0 and `gpt-6.2-sol` at medium effort, in the fork's TUI in a
+scratch `CODEX_HOME`:
+
+| case | what happened |
+|---|---|
+| start, nothing else to do | the turn ended 11 s in; 51 s later the news started a turn by itself, shown as a blocked `Stop` hook with the update, and the parent relayed the answer |
+| the user types while the subagent works | answered at once, no Esc |
+| the news arrives during the user's own turn (a 45 s shell command) | the listener woke on it and steered it into that turn; the parent reported it there, and no wake followed |
+| the news arrives during the parent's own turn, which started it | delivered after the tool call by `PostToolUse`, once |
+| `mcodex --profile op-dev` (memory-framework) launching the fork | memory injected by mem's hooks; the news woke the parent as above |
+| stock codex-cli 0.175.0, the same plugin | the synchronous `Stop` hook held the turn and continued it with the news; the async one returned at once |
 
 ## Protocol facts relied on (codex-cli 0.170.0)
 

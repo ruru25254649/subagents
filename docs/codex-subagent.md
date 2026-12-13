@@ -120,7 +120,7 @@ runtime puts the child's messages and final answer into the parent's context and
 | Parent is... | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | working | `PostToolUse` hook adds the push to its context after the next tool call | the same | `PreInvocation` hook adds it before the next model call |
-| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`). See [Why Codex holds the turn](#why-codex-holds-the-turn) | a doorbell (a start, send, answer or wait call still open in the background) is answered, which wakes the agent; the `PreInvocation` hook adds the push. With no doorbell open, as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
+| idle, turn ended | the `Stop` hook stayed behind as a background listener (`asyncRewake`); the push makes it exit with status 2, which wakes the agent with the push as a system message | stock Codex has no background hook: the `Stop` hook keeps the turn open while a subagent works, and continues the agent with the push (`decision: block`). On the rewake fork, as Claude Code: a background (`async`) `Stop` hook listens and exits with status 2. See [Why Codex holds the turn](#why-codex-holds-the-turn) | a doorbell (a start, send, answer or wait call still open in the background) is answered, which wakes the agent; the `PreInvocation` hook adds the push. With no doorbell open, as Codex: the `Stop` hook keeps the turn open (`decision: continue`) |
 | typing a new prompt | `UserPromptSubmit` hook | the same | `PreInvocation` hook |
 
 Each push is delivered exactly once, by whichever path gets there first. There is one listener
@@ -165,9 +165,30 @@ its own app-server, which the daemon cannot reach, whenever it is started with a
 (other than a boolean `features.*` and a few display keys), `--profile` or `--no-daemon`, and
 memory-framework's `mcodex` passes `-c` for its memory roles. Its Codex hooks also act only in
 the environment of their own launch, which a shared daemon does not have. The `Stop` hold works
-however Codex was started, under every account (`CODEX_HOME`) and with `mcodex`. A Codex that
-let the plugin start a turn in its own app-server would not need the hold; that is a change to
-Codex, for later. See [Waking an idle Codex parent](codex-subagent-design.md#waking-an-idle-codex-parent).
+however Codex was started, under every account (`CODEX_HOME`) and with `mcodex`.
+
+The rewake fork of Codex, [codex-rewake](https://github.com/ruru25254649/codex-rewake), removes
+the hold. It follows every stable Codex release, with builds for Linux (x86-64, arm64) and
+Apple silicon Macs; install it beside the official Codex, as the command `codex-rewake`, with
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ruru25254649/codex-rewake/main/install.sh | sh
+```
+
+and run that in place of `codex`; with memory-framework,
+`MEM_CODEX_BIN=~/.local/bin/codex-rewake mcodex`. There an `async: true` `Stop` hook that exits with status 2 wakes the agent with its
+stderr, as Claude Code's `asyncRewake` hooks do: the news starts a turn when the parent is idle
+and joins its turn when it is not, so the user can type at any time. The fork does this for a
+TUI's sessions only, and tells their hooks so with `CODEX_HOOK_REWAKE=1`; the hook runs in the
+TUI's own process, with `mcodex`'s environment and the session's `CODEX_HOME`. The plugin
+registers two `Stop` hooks, and each does nothing where the other applies:
+
+| | stock Codex, or the fork's `codex exec` | the fork's TUI (`CODEX_HOOK_REWAKE=1`) |
+|---|---|---|
+| `Stop` (synchronous) | holds the turn and continues it with the news | lets the turn end |
+| `StopAsync` (`async: true`) | returns at once | listens, as Claude Code's `Stop` hook does, and exits with status 2 with the news |
+
+See [Waking an idle Codex parent](codex-subagent-design.md#waking-an-idle-codex-parent).
 
 ### What wakes the parent, and when
 
@@ -187,11 +208,13 @@ Waking a parent costs it a whole step over its full context, so only what it mus
   not seen it yet. One hook answers each `Stop` for both kinds: the first to take the parent's
   lock, once per `Stop` even on a host that runs its hooks one after another.
 - `codex_status` shows what a subagent is doing without waking anything: its tool calls so far, its
-  latest action and when, and its latest progress note. Asked again within two minutes with
-  nothing new (no push, no progress note, no change of status; tool activity does not count),
-  while a subagent works and the user has not spoken since, the call waits until something
-  changes, for at most ten minutes (`SUBAGENTS_HOLD_MAX`). `codex_events` with `after` and no newer
-  events does the same.
+  latest action and when, and its latest progress note. It always answers at once. Asked again
+  within two minutes with nothing new (no push, no progress note, no change of status; tool
+  activity does not count), while a subagent works and the user has not spoken since, the answer
+  starts with a note that nothing has changed and that updates come by themselves. `codex_events`
+  with `after` and no newer events does the same. (Before 0.10 such a call waited for a change,
+  for up to ten minutes; but a waiting call holds the host's turn, and the user's next message
+  waited behind it.)
 
 Jobs know their parent. The CLI takes `--parent`, else the host's session variable
 (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server

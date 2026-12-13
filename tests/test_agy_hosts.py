@@ -356,42 +356,37 @@ def test_mcp_server_starts_waits_and_continues_a_job(agy):
         client.close()
 
 
-def test_mcp_status_asked_again_with_nothing_new_waits_for_a_change(agy, monkeypatch):
-    client = McpClient(SUBAGENTS_HOLD_MAX="20")
+def test_mcp_status_asked_again_with_nothing_new_answers_at_once_with_a_note(agy):
+    client = McpClient()
     try:
         client.request("initialize", {"protocolVersion": "2025-06-18"})
         text, _ = client.tool("agy_start", prompt="SLOW", memory="none", name="slow")
         job_id = text.split()[0].rstrip(":")
         agy.settle(job_id, "running")
+        first = client.tool("agy_status", job=job_id)[0]
+        assert "running" in first and "Nothing" not in first
+        # Asked again with nothing new: answered at once (a held call would hold the host's turn,
+        # and the user's next message with it), with a note that updates come by themselves.
         began = time.monotonic()
-        assert "running" in client.tool("agy_status", job=job_id)[0]  # A first look answers at once.
+        again = client.tool("agy_status", job=job_id)[0]
         assert time.monotonic() - began < 2
-        client.next += 1
-        looking = client.next
-        client.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": looking, "method": "tools/call", "params": {
-            "name": "agy_status", "arguments": {"job": job_id}}}) + "\n")
-        client.process.stdin.flush()
-        time.sleep(1.0)
-        client.next += 1  # The look is held; other calls are answered meanwhile.
-        client.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": client.next, "method": "tools/call", "params": {
-            "name": "agy_send", "arguments": {"job": job_id, "prompt": "done"}}}) + "\n")
-        client.process.stdin.flush()
-        answers = {}
-        while len(answers) < 2:
-            message = json.loads(client.process.stdout.readline())
-            answers[message["id"]] = message["result"]["content"][0]["text"]
-        assert "added to the running turn" in answers[client.next]
-        assert answers[looking].startswith("(Nothing had changed since you looked") and job_id in answers[looking]
-        assert time.monotonic() - began > 1.0
+        assert again.startswith("(Nothing has changed since you looked") and "do not poll" in again
+        assert job_id in again
+        events = client.tool("agy_events", job=job_id, after=10**6)[0]
+        assert events.startswith("No events.")
+        began = time.monotonic()
+        assert client.tool("agy_events", job=job_id, after=10**6)[0].startswith("(Nothing has changed")
+        assert time.monotonic() - began < 2
+        client.tool("agy_send", job=job_id, prompt="done")
         agy.settle(job_id)
-        assert "Nothing" not in client.tool("agy_status", job=job_id)[0]  # Nothing works now: no reason to hold.
+        assert "Nothing" not in client.tool("agy_status", job=job_id)[0]  # Nothing works now: no note.
     finally:
         client.close()
 
 
-def test_mcp_status_is_not_held_after_the_user_spoke(agy):
+def test_mcp_status_has_no_note_after_the_user_spoke(agy):
     from subagent_core import marks
-    client = McpClient(SUBAGENTS_HOLD_MAX="1.5", AGY_SUBAGENT_PARENT="conversation-h")
+    client = McpClient(AGY_SUBAGENT_PARENT="conversation-h")
     try:
         client.request("initialize", {"protocolVersion": "2025-06-18"})
         text, _ = client.tool("agy_start", prompt="SLOW", memory="none", name="slow")
@@ -399,11 +394,8 @@ def test_mcp_status_is_not_held_after_the_user_spoke(agy):
         agy.settle(job_id, "running")
         client.tool("agy_status", job=job_id)
         marks.note_prompt([store.Job.state_root()], "conversation-h")
-        began = time.monotonic()
-        assert "Nothing" not in client.tool("agy_status", job=job_id)[0] and time.monotonic() - began < 2
-        began = time.monotonic()  # Again, with nothing new and no word from the user: held until the limit.
-        text = client.tool("agy_status", job=job_id)[0]
-        assert text.startswith("(Nothing has changed for") and time.monotonic() - began > 1.4
+        assert "Nothing" not in client.tool("agy_status", job=job_id)[0]  # The user asked.
+        assert client.tool("agy_status", job=job_id)[0].startswith("(Nothing has changed since you looked")
     finally:
         client.close()
 

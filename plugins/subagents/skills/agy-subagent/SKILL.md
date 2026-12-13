@@ -58,8 +58,7 @@ open until a subagent has news, which is how its update wakes you: do not wait f
 refer to the subagent by its name.
 
 `agy_status` shows what a subagent is doing (tool calls, its latest action, its latest progress
-note) when you need to look. Asked again within two minutes with nothing new, it waits until
-something changes.
+note) when you need to look; it answers at once.
 
 ## Continue
 

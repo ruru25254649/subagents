@@ -43,9 +43,7 @@ from . import fmt, marks
 from .api import DECISIONS, ApiError
 from .store import CALLER_GUESSED, CALLER_REPORTED, CALLER_UNKNOWN, PLACEHOLDER_PARENT, StoreError
 
-LOOK_AGAIN = 120.0  # a status asked again this soon, with nothing new, waits for something new
-HOLD_MAX = 600.0    # at most this long; within every host's tool-call timeout
-HOLD_POLL = 0.5
+LOOK_AGAIN = 120.0  # a status asked again this soon, with nothing new, says so
 DISPATCH = ("start", "send", "answer")   # calls that hand work to subagents and return at once
 DOORBELLS = (*DISPATCH, "wait")         # under --bells, calls that stay open until news
 BELL_MAX = 86000.0  # a doorbell is answered before agy's time limit for the call (86400 s) ends it
@@ -141,8 +139,7 @@ class McpServer:
             f"nothing to wait for and nothing to poll: do not call {p}_status or sleep to wait for a subagent. "
             "If you have other work of your own for the request, make its calls in the same reply as the start; "
             "when you have nothing else to do, end your turn: you are continued with the news. "
-            f"{p}_status shows a job's progress and "
-            "what it is doing; asked again soon with nothing new, it waits until something changes."
+            f"{p}_status shows a job's progress and what it is doing."
         )
 
     @classmethod
@@ -195,8 +192,8 @@ class McpServer:
                 "name": f"{p}_status",
                 "description": ("Status, model, memory, context usage, what it is doing (tool calls, latest action), "
                                 "latest progress note and unread updates of one job, or of every job this session "
-                                "started. Asked again within two minutes with nothing new, it waits until a job "
-                                "pushes, sends progress or changes status."),
+                                "started. It answers at once; updates reach you by themselves, so do not ask again "
+                                "to wait for them."),
                 "inputSchema": schema({"job": job}),
             },
             {
@@ -207,7 +204,7 @@ class McpServer:
             {
                 "name": f"{p}_events",
                 "description": ("A job's journal: its messages, commands and tool calls, file changes. For checking on a "
-                                "long job. With `after` and nothing new, asked again soon, it waits like status."),
+                                "long job."),
                 "inputSchema": schema({"job": job, "after": {"type": "integer", "description": "Only events after this number."}}, ("job",)),
             },
             {
@@ -346,7 +343,6 @@ class McpServer:
         self._looked: dict[tuple, tuple[float, tuple]] = {}
         self._cancelled: set = set()
         self._out = threading.Lock()
-        self.hold_max = float(os.environ.get("SUBAGENTS_HOLD_MAX") or HOLD_MAX)
 
     def host_note(self) -> str:
         return self.HOST_NOTES.get(self.host or "", "")
@@ -410,7 +406,7 @@ class McpServer:
             jobs = [a["job"]] if a.get("job") else list(dict.fromkeys(self.started))
             if not jobs:
                 return "This session has started no job."
-            note = self.held(self.caller(request_meta), ("status", *jobs), jobs, request_id)
+            note = self.repeated(self.caller(request_meta), ("status", *jobs), jobs)
             return note + "\n".join(fmt.job_text(api.status(job)) for job in jobs)
         if operation == "result":
             value = api.result(a["job"], a.get("turn"))
@@ -419,7 +415,7 @@ class McpServer:
             after = int(a.get("after") or 0)
             note = ""
             if after and not api.events(a["job"], after)["events"]:
-                note = self.held(self.caller(request_meta), ("events", a["job"], after), [a["job"]], request_id)
+                note = self.repeated(self.caller(request_meta), ("events", a["job"], after), [a["job"]])
             value = api.events(a["job"], after)
             return note + ("\n".join(
                 f"{event['seq']}{'*' if event.get('push') else ''} {api.describe_event(event)}" for event in value["events"]
@@ -451,10 +447,14 @@ class McpServer:
                 state.append((job_id, "gone", None, None))
         return tuple(state)
 
-    def held(self, caller: str, key: tuple, jobs: list[str], request_id: object = None) -> str:
-        """Hold a look that repeats the last one (same caller, same jobs) within LOOK_AGAIN seconds
-        when nothing has changed, a job is working and the user has not spoken since: until
-        something changes, the user speaks, or `hold_max` seconds. A note on it, or ""."""
+    def repeated(self, caller: str, key: tuple, jobs: list[str]) -> str:
+        """A note for a look that repeats the last one (same caller, same jobs) within LOOK_AGAIN
+        seconds while a job works, with nothing changed and no word from the user since, or "".
+
+        The look is answered at once all the same. It used to be held until something changed,
+        so that polling cost time rather than calls; but a held call holds the host's turn too,
+        and the user's next message waits behind it (it reaches the host's hooks only when the
+        call ends). Updates reach the parent by themselves: the note says so."""
         now = time.time()
         state = self._state(jobs)
         before = self._looked.get((caller, key))
@@ -463,19 +463,10 @@ class McpServer:
             return ""
         if not any(entry[1] in ("starting", "running") for entry in state):
             return ""
-        roots = self.roots()
-        if marks.prompted_at(roots, caller) > before[0]:
+        if marks.prompted_at(self.roots(), caller) > before[0]:
             return ""
-        began = time.monotonic()
-        while time.monotonic() - began < self.hold_max and request_id not in self._cancelled:
-            time.sleep(HOLD_POLL)
-            current = self._state(jobs)
-            if current != state or marks.prompted_at(roots, caller) > before[0]:
-                self._looked[(caller, key)] = (time.time(), current)
-                return (f"(Nothing had changed since you looked {now - before[0]:.0f} seconds before; this look "
-                        f"waited {time.monotonic() - began:.0f} seconds for a change.)\n")
-        return (f"(Nothing has changed for {time.monotonic() - began + now - before[0]:.0f} seconds. Updates reach "
-                "you by themselves: end your turn when you have nothing else to do.)\n")
+        return (f"(Nothing has changed since you looked {now - before[0]:.0f} seconds ago. Updates reach you by "
+                "themselves: do not poll; end your turn when you have nothing else to do.)\n")
 
     # -- the wire --------------------------------------------------------------------------------
 

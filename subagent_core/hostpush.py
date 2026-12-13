@@ -10,9 +10,13 @@ own subagents:
   it exits with status 2. agy: the start, send and answer calls themselves, which agy runs in the
   background and the server leaves open as doorbells until there is news (see
   `subagent_core.bells`); its `PreInvocation` hook then hands the news over, and `Stop` lets the
-  turn end. Codex has no background hook that can wake an idle agent: there `Stop` holds the
+  turn end. Stock Codex has no background hook that can wake an idle agent: there `Stop` holds the
   turn open until the subagent pushes, then continues the parent with the update. So does agy's
   when nothing else is listening and the agent, told so, did not open a doorbell (`<prefix>_wait`).
+  A Codex built with rewake (the subagents fork, which sets `CODEX_HOOK_REWAKE=1` for the hooks of
+  a TUI's session) wakes an idle agent when an async `Stop` hook exits with status 2: there the
+  plugin's async `Stop` hook (`StopAsync`) listens as Claude Code's does, and `Stop` lets the turn
+  end. The plugin registers both; each does nothing where the other applies.
 
 The receipts of start, send and answer calls go back to the model as the host gives them, as for
 the hosts' own subagents. Until 0.8 the hooks ended a reply made only of such calls instead; measured
@@ -51,6 +55,7 @@ from .store import CALLER_REPORTED, CLAIM_TTL, StoreError, unbound
 
 HOSTS = ("claude", "codex", "agy")
 DOORBELL_WAIT = 2.0     # how long agy's Stop allows a server to hang the doorbell of a call just made
+REWAKE = "CODEX_HOOK_REWAKE"  # set by a Codex whose async Stop hooks can wake the agent (exit status 2)
 
 
 def _host_present(started_under: int) -> bool:
@@ -258,6 +263,15 @@ class HostPush:
             return None
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
+    def codex_stop_async(self, payload: dict) -> str:
+        """Codex built with rewake (`CODEX_HOOK_REWAKE=1`, see docs/codex-subagent.md): the background
+        Stop hook listens in the parent's place, as Claude Code's does. A returned text wakes it."""
+        parent = payload.get("session_id")
+        if os.environ.get(REWAKE) != "1" or not isinstance(parent, str) or not parent:
+            return ""  # Stock Codex: the synchronous Stop hook holds the turn instead.
+        self._settle_claims(parent)
+        return self._stop(parent, payload, sequential=False)
+
     def claude_stop(self, payload: dict) -> str:
         """The parent ended its turn: listen in its place. A returned text wakes it (exit status 2)."""
         parent = payload.get("session_id")
@@ -283,7 +297,9 @@ class HostPush:
                 return None
             return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
         if event == "Stop":
-            # No hook of Codex can wake an idle agent later: hold the turn open while a subagent works.
+            if os.environ.get(REWAKE) == "1":
+                return None  # A Codex that async Stop hooks can wake: the StopAsync hook listens.
+            # No hook of stock Codex can wake an idle agent later: hold the turn open while a subagent works.
             # (A `turn/start` through Codex's app-server daemon could, but not for a TUI that runs its
             # own app-server, as one started by `mcodex` does: see docs/codex-subagent.md.)
             # Whether Codex runs a Stop's hooks in parallel is not documented; its payload names the turn.
@@ -387,8 +403,9 @@ class HostPush:
             payload = json.loads(sys.stdin.read() or "null")
             if host == "claude" and event == "PostToolUseListener":
                 return 0  # The listener of a turn the hooks ended (plugins before 0.9): none is ended now.
-            if host == "claude" and event == "Stop":
-                text = self.claude_stop(payload) if isinstance(payload, dict) else ""
+            if (host, event) in (("claude", "Stop"), ("codex", "StopAsync")):
+                stop = self.claude_stop if host == "claude" else self.codex_stop_async
+                text = stop(payload) if isinstance(payload, dict) else ""
                 if text:
                     # Status 2 with the message on stderr: wakes the agent (the hook runs in the
                     # background), or blocks the stop.

@@ -86,6 +86,47 @@ def test_claude_stop_hook_stays_as_the_listener_and_wakes_the_agent(codex):
     assert api.inbox("session-3")["pushes"] == []
 
 
+def codex_stop_hook(session: str, event: str, **environment: str) -> subprocess.Popen:
+    """A Codex Stop hook as the host runs it; `StopAsync` is the plugin's background one."""
+    process = subprocess.Popen([str(CLI), "hook", "codex", event], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, env=dict(os.environ, **environment))
+    process.stdin.write(json.dumps({"session_id": session, "turn_id": "t1", "hook_event_name": "Stop"}))
+    process.stdin.close()
+    return process
+
+
+def test_a_codex_that_async_stop_hooks_can_wake_is_not_held_but_woken(codex):
+    """A Codex built with rewake sets CODEX_HOOK_REWAKE=1: the background Stop hook listens, as
+    Claude Code's does, and wakes the agent with status 2; the synchronous one lets the turn end."""
+    view = api.start("SLOW", memory_choice="none", parent="codex-rewake", name="builder")
+    codex.settle(view["job"], "running")
+    synchronous = codex_stop_hook("codex-rewake", "Stop", CODEX_HOOK_REWAKE="1")
+    assert synchronous.wait(timeout=10) == 0 and synchronous.stdout.read() == ""
+    listener = codex_stop_hook("codex-rewake", "StopAsync", CODEX_HOOK_REWAKE="1")
+    time.sleep(1.2)
+    assert listener.poll() is None  # The subagent works and is silent; the listener stays.
+    second = codex_stop_hook("codex-rewake", "StopAsync", CODEX_HOOK_REWAKE="1")
+    assert second.wait(timeout=10) == 0 and second.stderr.read() == ""  # One listener is enough.
+    api.send(view["job"], "finish now")
+    assert listener.wait(timeout=20) == 2 and listener.stdout.read() == ""
+    text = listener.stderr.read()
+    assert text.startswith("Updates from Codex subagents you started") and "steered: finish now" in text
+
+
+def test_stock_codex_holds_the_turn_and_leaves_the_background_stop_hook_idle(codex, monkeypatch, capsys):
+    monkeypatch.delenv("CODEX_HOOK_REWAKE", raising=False)
+    view = api.start("SLOW", memory_choice="none", parent="codex-stock")
+    codex.settle(view["job"], "running")
+    began = time.monotonic()
+    assert hook(monkeypatch, capsys, "codex", "StopAsync", {"session_id": "codex-stock", "turn_id": "t1"}) is None
+    assert time.monotonic() - began < 5  # It returns at once: the synchronous Stop hook holds the turn.
+    api.send(view["job"], "finish now")
+    output = hook(monkeypatch, capsys, "codex", "Stop", {"session_id": "codex-stop", "turn_id": "t2"})
+    assert output is None  # Not this parent's job: nothing to hold for.
+    output = hook(monkeypatch, capsys, "codex", "Stop", {"session_id": "codex-stock", "turn_id": "t3"})
+    assert output["decision"] == "block" and "steered: finish now" in output["reason"]
+
+
 def test_listener_leaves_without_taking_a_push_when_the_host_is_gone(codex):
     view = api.start("SLOW", memory_choice="none", parent="session-4")
     codex.settle(view["job"], "running")

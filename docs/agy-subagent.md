@@ -231,11 +231,13 @@ Waking a parent costs it a whole step over its full context, so only what it mus
   not seen it yet. One hook answers each `Stop` for both kinds: the first to take the parent's
   lock, once per `Stop` even on a host that runs its hooks one after another.
 - `agy_status` shows what a subagent is doing without waking anything: its tool calls so far, its
-  latest action and when, and its latest progress note. Asked again within two minutes with
-  nothing new (no push, no progress note, no change of status; tool activity does not count),
-  while a subagent works and the user has not spoken since, the call waits until something
-  changes, for at most ten minutes (`SUBAGENTS_HOLD_MAX`). `agy_events` with `after` and no newer
-  events does the same.
+  latest action and when, and its latest progress note. It always answers at once. Asked again
+  within two minutes with nothing new (no push, no progress note, no change of status; tool
+  activity does not count), while a subagent works and the user has not spoken since, the answer
+  starts with a note that nothing has changed and that updates come by themselves. `agy_events`
+  with `after` and no newer events does the same. (Before 0.10 such a call waited for a change,
+  for up to ten minutes; but a waiting call holds the host's turn, and the user's next message
+  waited behind it.)
 
 Jobs know their parent. The CLI takes `--parent`, else the host's session variable
 (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`). The MCP server

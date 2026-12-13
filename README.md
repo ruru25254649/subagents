@@ -20,9 +20,10 @@ Routine progress is only recorded, for `status` to show, and comes along with th
 that wakes the parent; it never interrupts the parent itself. Updates that come close together,
 from any of the parent's subagents of either kind, wake it once. Starting or messaging a
 subagent returns at once, and the parent goes on with its own work in the same reply. The parent
-never has to wait or poll; `send` answers or redirects a subagent while it works. A Codex parent
-has no way to be woken later, so its turn is held open while its subagents work (see
-[Why Codex holds the turn](docs/codex-subagent.md#why-codex-holds-the-turn)).
+never has to wait or poll; `send` answers or redirects a subagent while it works. Stock Codex has
+no way to wake a parent later, so there its turn is held open while its subagents work; the
+rewake fork of Codex, [codex-rewake](https://github.com/ruru25254649/codex-rewake), wakes it as
+Claude Code does (see [Why Codex holds the turn](docs/codex-subagent.md#why-codex-holds-the-turn)).
 
 Python 3.11+, standard library only.
 

@@ -61,7 +61,12 @@ def test_codex_gets_both_servers_and_plain_hooks():
     hooks = load(manifest["hooks"])["hooks"]
     assert set(hooks) == {"PostToolUse", "UserPromptSubmit", "Stop"}
     assert all("asyncRewake" not in entry["hooks"][0] for entries in hooks.values() for entry in entries)
-    assert hooks["Stop"][0]["hooks"][0]["timeout"] >= 86400
+    # Stock Codex: the synchronous Stop hook holds the turn. A Codex built with rewake: the
+    # background one listens and wakes the agent (see docs/codex-subagent.md).
+    (synchronous, background) = hooks["Stop"][0]["hooks"]
+    assert synchronous["timeout"] >= 86400 and not synchronous.get("async") and "hook codex Stop;" in synchronous["command"]
+    assert background["async"] is True and background["timeout"] >= 86400
+    assert "hook codex StopAsync;" in background["command"]
 
 
 def test_agy_gets_both_servers_with_doorbells_and_its_own_hooks():
