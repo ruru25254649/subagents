@@ -36,6 +36,7 @@ from .store import Job, StoreError
 
 FINAL_PUSH_LIMIT = 12000
 STOP_GRACE = 8.0  # seconds a stopping worker waits for agy to end a cancelled turn
+CONFIG_OPTION_WAIT = 5.0  # seconds to wait for a delayed config_option_update if session/new omitted it
 MESSAGE_LIMIT = 4000
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 # Thinking levels, as `agy --effort` names them. Which ones a model takes is agy's to say: the
@@ -89,6 +90,25 @@ def _values(option: dict | None) -> list[str]:
     return [str(o.get("value")) for o in option.get("options") or [] if isinstance(o, dict)]
 
 
+def _models_from_legacy(models: object) -> list[str]:
+    """Base model IDs from ACP's `models.availableModels` when `configOptions` omits `model`."""
+    if not isinstance(models, dict):
+        return []
+    found: list[str] = []
+    for item in models.get("availableModels") or []:
+        if not isinstance(item, dict) or not item.get("modelId"):
+            continue
+        model_id = str(item["modelId"])
+        base = model_id
+        for level in LEVEL_ORDER:
+            if model_id.endswith("-" + level):
+                base = model_id[: -len(level) - 1]
+                break
+        if base and base not in found:
+            found.append(base)
+    return found
+
+
 def transcript_path(session: str) -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "brain" / session / ".system_generated" / "logs" / "transcript.jsonl"
 
@@ -101,6 +121,7 @@ class Worker:
         self.acp: Acp | None = None
         self.session: str | None = self.record.get("session") if isinstance(self.record.get("session"), str) else None
         self.options: dict[str, dict] = {}
+        self.fallback_models: list[str] = []
         self.effective: dict[str, object] = dict(self.record.get("effective") or {})
         self.turn_number = int(self.record.get("turns") or 0)
         self.turn_kind: str | None = None  # "turn" or "compact" while one runs
@@ -191,11 +212,58 @@ class Worker:
                 raise Stop("failed", "agy did not return a session ID")
             kind = "started"
         self.options = _options(result.get("configOptions"))
+        self.fallback_models = _models_from_legacy(result.get("models"))
+        self.drain_config_updates()
         self.configure(spec.get("model"), spec.get("effort"), spec.get("mode"))
         # The first message is already queued; do not report a moment of idleness before it starts.
         status = "running" if self.job.has_commands() else "idle"
         self.job.update(status=status, session=self.session, effective=self.effective, pid=os.getpid(), error=None)
         self.job.append_event(kind, session=self.session, **{k: v for k, v in self.effective.items() if v})
+
+    def _apply_config_update(self, message: dict) -> bool:
+        if message.get("method") != "session/update":
+            return False
+        params = message.get("params")
+        update = params.get("update") if isinstance(params, dict) else None
+        if isinstance(update, dict) and update.get("sessionUpdate") == "config_option_update":
+            self.options = _options(update.get("configOptions")) or self.options
+            return True
+        return False
+
+    def drain_config_updates(self, *, wait_for: str | None = None, timeout: float = 0.0) -> None:
+        """Apply queued `config_option_update` notifications without losing other messages.
+
+        If `wait_for` is still missing and `timeout > 0`, wait up to `timeout` seconds for
+        `agy acp` to push a `config_option_update` carrying it (e.g. after a slow model-catalog fetch).
+        """
+        if self.acp is None:
+            return
+        kept: list[dict] = []
+        deadline = time.monotonic() + timeout if (wait_for and wait_for not in self.options and timeout > 0) else 0.0
+        while True:
+            drained_any = False
+            while True:
+                try:
+                    message = self.acp.incoming.get_nowait()
+                except queue.Empty:
+                    break
+                drained_any = True
+                if not self._apply_config_update(message):
+                    kept.append(message)
+            if not wait_for or wait_for in self.options or not deadline or self.acp.closed.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not drained_any:
+                try:
+                    message = self.acp.incoming.get(timeout=min(0.1, remaining))
+                except queue.Empty:
+                    continue
+                if not self._apply_config_update(message):
+                    kept.append(message)
+        for message in kept:
+            self.acp.incoming.put(message)
 
     def discard_replay(self) -> None:
         """`session/load` replays the conversation as updates before it answers; they are not news."""
@@ -209,6 +277,8 @@ class Worker:
                 break
             if message.get("method") != "session/update":
                 kept.append(message)
+            else:
+                self._apply_config_update(message)
         for message in kept:
             assert self.acp is not None
             self.acp.incoming.put(message)
@@ -217,27 +287,47 @@ class Worker:
         assert self.acp is not None
         option = self.options.get(config_id)
         if option is None:
-            raise Stop("failed", f"agy offers no `{config_id}` setting for this session")
-        values = _values(option)
-        if values and value not in values:
-            what = {"thought_level": "thinking level", "model": "model", "mode": "mode"}.get(config_id, config_id)
-            scope = ""
-            if config_id == "thought_level" and self.options.get("model"):
-                scope = f" for model {self.options['model'].get('currentValue')}"
-            raise Stop("failed", f"{what} {value!r} is not offered by agy{scope}. Available: {', '.join(values)}")
-        result = self.acp.request("session/set_config_option",
-                                  {"sessionId": self.session, "configId": config_id, "value": value}, timeout=60)
+            # `agy acp` can transiently omit `model` (or all configOptions) from `session/new` when its
+            # initial model-catalog fetch lags. Only fail client-side when the session already reported
+            # a model catalog that genuinely omits this option (e.g. `thought_level` on an orchestrator).
+            if config_id != "model" and "model" in self.options:
+                raise Stop("failed", f"agy offers no `{config_id}` setting for this session")
+        else:
+            values = _values(option)
+            if values and value not in values:
+                what = {"thought_level": "thinking level", "model": "model", "mode": "mode"}.get(config_id, config_id)
+                scope = ""
+                if config_id == "thought_level" and self.options.get("model"):
+                    scope = f" for model {self.options['model'].get('currentValue')}"
+                raise Stop("failed", f"{what} {value!r} is not offered by agy{scope}. Available: {', '.join(values)}")
+        try:
+            result = self.acp.request("session/set_config_option",
+                                      {"sessionId": self.session, "configId": config_id, "value": value}, timeout=60)
+        except AcpError as exc:
+            if option is None:
+                raise Stop("failed", f"agy rejected `{config_id}`={value!r}: {exc}") from None
+            raise
         if result.get("configOptions"):
             self.options = _options(result["configOptions"])
 
     def configure(self, model: object, effort: object, mode: object) -> None:
+        mode_applied = False
+        if (model or effort) and "model" not in self.options:
+            # Applying `mode` first when available lets `agy` return a fresh `configOptions` snapshot
+            # immediately; otherwise wait briefly for an async `config_option_update`.
+            if mode and "mode" in self.options:
+                self.set_option("mode", str(mode))
+                mode_applied = True
+            if "model" not in self.options:
+                self.drain_config_updates(wait_for="model", timeout=CONFIG_OPTION_WAIT)
         if model:
-            base, implied = split_model(str(model), _values(self.options.get("model")))
+            offered_models = _values(self.options.get("model")) or self.fallback_models
+            base, implied = split_model(str(model), offered_models)
             self.set_option("model", base)
             effort = effort or implied
         if effort:
             self.set_option("thought_level", str(effort))
-        if mode:
+        if mode and not mode_applied:
             self.set_option("mode", str(mode))
         offered: dict[str, list[str]] = {}
         for key, config_id in (("model", "model"), ("effort", "thought_level"), ("mode", "mode")):
