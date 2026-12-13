@@ -90,6 +90,17 @@ def _values(option: dict | None) -> list[str]:
     return [str(o.get("value")) for o in option.get("options") or [] if isinstance(o, dict)]
 
 
+def _config_update(message: dict) -> dict | None:
+    """The update of a `config_option_update` notification, or None for any other message."""
+    if message.get("method") != "session/update":
+        return None
+    params = message.get("params")
+    update = params.get("update") if isinstance(params, dict) else None
+    if isinstance(update, dict) and update.get("sessionUpdate") == "config_option_update":
+        return update
+    return None
+
+
 def _models_from_legacy(models: object) -> list[str]:
     """Base model IDs from ACP's `models.availableModels` when `configOptions` omits `model`."""
     if not isinstance(models, dict):
@@ -220,15 +231,16 @@ class Worker:
         self.job.update(status=status, session=self.session, effective=self.effective, pid=os.getpid(), error=None)
         self.job.append_event(kind, session=self.session, **{k: v for k, v in self.effective.items() if v})
 
+    def take_options(self, config_options: object) -> None:
+        """agy's current settings, from an update or a reply; an empty list changes nothing."""
+        self.options = _options(config_options) or self.options
+
     def _apply_config_update(self, message: dict) -> bool:
-        if message.get("method") != "session/update":
+        update = _config_update(message)
+        if update is None:
             return False
-        params = message.get("params")
-        update = params.get("update") if isinstance(params, dict) else None
-        if isinstance(update, dict) and update.get("sessionUpdate") == "config_option_update":
-            self.options = _options(update.get("configOptions")) or self.options
-            return True
-        return False
+        self.take_options(update.get("configOptions"))
+        return True
 
     def drain_config_updates(self, *, wait_for: str | None = None, timeout: float = 0.0) -> None:
         """Apply queued `config_option_update` notifications without losing other messages.
@@ -275,10 +287,10 @@ class Worker:
                 break
             if message is None:
                 break
-            if message.get("method") != "session/update":
+            # A config update is agy's current settings, not the replay: it is kept, and applied
+            # (drain_config_updates) once the options of the answer to `session/load` are in.
+            if message.get("method") != "session/update" or _config_update(message) is not None:
                 kept.append(message)
-            else:
-                self._apply_config_update(message)
         for message in kept:
             assert self.acp is not None
             self.acp.incoming.put(message)
@@ -307,8 +319,7 @@ class Worker:
             if option is None:
                 raise Stop("failed", f"agy rejected `{config_id}`={value!r}: {exc}") from None
             raise
-        if result.get("configOptions"):
-            self.options = _options(result["configOptions"])
+        self.take_options(result.get("configOptions"))
 
     def configure(self, model: object, effort: object, mode: object) -> None:
         mode_applied = False
@@ -520,7 +531,7 @@ class Worker:
         elif kind == "session_info_update" and update.get("title"):
             self.job.update(title=str(update["title"])[:200])
         elif kind == "config_option_update":
-            self.options = _options(update.get("configOptions")) or self.options
+            self.take_options(update.get("configOptions"))
 
     def agent_request(self, request_id: object, method: str, params: dict) -> None:
         assert self.acp is not None

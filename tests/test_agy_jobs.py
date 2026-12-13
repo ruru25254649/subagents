@@ -161,7 +161,22 @@ def test_transient_missing_model_config_option_recovers(agy, monkeypatch):
         start("hi", model="gpt-9")
 
 
-def test_discard_replay_preserves_config_option_update():
+def test_a_loaded_session_takes_the_options_that_came_with_its_replay(agy, monkeypatch):
+    view = start("first", model="gemini-4-carbon", effort="low", linger=0.5)
+    agy.pushes(view["job"])
+    agy.settle(view["job"], "detached")
+    # agy cannot resume it, so the worker loads it: the replay brings the options, the answer only `mode`.
+    monkeypatch.setenv("FAKE_AGY_OMIT_MODEL_CONFIG", "load_replay")
+    api.send(view["job"], "second")
+    [event] = agy.pushes(view["job"])
+    assert event["final"] == "echo: second"
+    assert len(agy.requests("session/load")) == 1
+    configured = [r["params"]["configId"] for r in agy.requests("session/set_config_option")]
+    assert configured[-3:] == ["model", "thought_level", "mode"]  # Not mode first, as when `model` is missing.
+    assert api.status(view["job"])["effective"] == {"model": "gemini-4-carbon", "effort": "low", "mode": "auto"}
+
+
+def test_discard_replay_keeps_config_option_updates_for_later():
     import queue
     w = worker.Worker.__new__(worker.Worker)
     w.options = {}
@@ -178,7 +193,10 @@ def test_discard_replay_preserves_config_option_update():
     }}})
     w.acp.incoming.put({"method": "session/request_permission", "id": 7, "params": {}})
     w.discard_replay()
-    assert "model" in w.options and w.options["model"]["currentValue"] == "gemini-4-neon"
+    # The replay is gone; the config update waits, in order, for the session's own options to be set.
+    assert w.options == {}
+    w.drain_config_updates()
+    assert w.options["model"]["currentValue"] == "gemini-4-neon"
     assert w.acp.incoming.get_nowait()["id"] == 7
     assert w.acp.incoming.empty()
 

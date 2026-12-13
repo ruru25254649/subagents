@@ -178,9 +178,13 @@ def handle(message):
             entry[0].set()
         return
     log(message)
+    omission = os.environ.get("FAKE_AGY_OMIT_MODEL_CONFIG", "")
     if method == "initialize":
+        sessions = {"resume": {}, "load": {}, "close": {}}
+        if omission == "load_replay":
+            del sessions["resume"]  # The worker loads the session instead, and agy replays it.
         send({"id": request_id, "result": {"protocolVersion": 1, "agentCapabilities": {
-            "loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}, "close": {}}}}})
+            "loadSession": True, "sessionCapabilities": sessions}}})
     elif method in ("session/new", "session/resume", "session/load"):
         if method == "session/new":
             state["session"] = f"s{os.getpid()}{int(time.time() * 1000) % 100000}"
@@ -196,9 +200,10 @@ def handle(message):
                 for old in state["history"]:
                     update("user_message_chunk", content={"type": "text", "text": old})
                     update("agent_message_chunk", content={"type": "text", "text": "old answer"})
+                if omission == "load_replay":  # The options come with the replay, not with the answer.
+                    update("config_option_update", configOptions=config_options())
         state["servers"] = params.get("mcpServers") or []
         log({"env": {k: v for k, v in os.environ.items() if k.startswith(("MEM_", "MEMORY_", "CLAUDE_CODE", "AGY_SUBAGENT_P"))}})
-        omission = os.environ.get("FAKE_AGY_OMIT_MODEL_CONFIG", "")
         opts = config_options()
         if method == "session/new" and omission == "delayed":
             opts = [o for o in opts if o["id"] == "mode"]
@@ -206,6 +211,8 @@ def handle(message):
             opts = [o for o in opts if o["id"] == "mode"]
         elif method == "session/new" and omission == "empty":
             opts = []
+        elif method == "session/load" and omission == "load_replay":
+            opts = [o for o in opts if o["id"] == "mode"]
         result = {"configOptions": opts}
         if method == "session/new" and omission == "empty":
             result["models"] = {"availableModels": [{"modelId": f"{m}-{l}"} for m in MODELS for l in LEVELS[m][0]]}
@@ -230,7 +237,7 @@ def handle(message):
         if config_id == "model":
             state["config"].pop("thought_level", None)  # A new model starts at its own default level.
         save()
-        if config_id == "mode" and os.environ.get("FAKE_AGY_OMIT_MODEL_CONFIG") == "delayed":
+        if config_id == "mode" and omission == "delayed":
             send({"id": request_id, "result": {"configOptions": [o for o in config_options() if o["id"] == "mode"]}})
         else:
             send({"id": request_id, "result": {"configOptions": config_options()}})
