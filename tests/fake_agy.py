@@ -198,13 +198,31 @@ def handle(message):
                     update("agent_message_chunk", content={"type": "text", "text": "old answer"})
         state["servers"] = params.get("mcpServers") or []
         log({"env": {k: v for k, v in os.environ.items() if k.startswith(("MEM_", "MEMORY_", "CLAUDE_CODE", "AGY_SUBAGENT_P"))}})
-        result = {"configOptions": config_options()}
+        omission = os.environ.get("FAKE_AGY_OMIT_MODEL_CONFIG", "")
+        opts = config_options()
+        if method == "session/new" and omission == "delayed":
+            opts = [o for o in opts if o["id"] == "mode"]
+        elif method == "session/new" and omission == "mode_only":
+            opts = [o for o in opts if o["id"] == "mode"]
+        elif method == "session/new" and omission == "empty":
+            opts = []
+        result = {"configOptions": opts}
+        if method == "session/new" and omission == "empty":
+            result["models"] = {"availableModels": [{"modelId": f"{m}-{l}"} for m in MODELS for l in LEVELS[m][0]]}
         if method == "session/new":
             result["sessionId"] = state["session"]
             save()
         send({"id": request_id, "result": result})
+        if method == "session/new" and omission == "delayed":
+            def _push_late():
+                time.sleep(0.15)
+                update("config_option_update", configOptions=config_options())
+            threading.Thread(target=_push_late, daemon=True).start()
     elif method == "session/set_config_option":
         config_id, value = params["configId"], params["value"]
+        if config_id == "model" and value not in MODELS:
+            send({"id": request_id, "error": {"code": -32602, "message": f"Unknown model ID: {value}"}})
+            return
         if config_id == "thought_level" and value not in LEVELS[state["config"].get("model", "gemini-4-neon")][0]:
             send({"id": request_id, "error": {"code": -32602, "message": f'Thinking level "{value}" is not offered'}})
             return
@@ -212,7 +230,10 @@ def handle(message):
         if config_id == "model":
             state["config"].pop("thought_level", None)  # A new model starts at its own default level.
         save()
-        send({"id": request_id, "result": {"configOptions": config_options()}})
+        if config_id == "mode" and os.environ.get("FAKE_AGY_OMIT_MODEL_CONFIG") == "delayed":
+            send({"id": request_id, "result": {"configOptions": [o for o in config_options() if o["id"] == "mode"]}})
+        else:
+            send({"id": request_id, "result": {"configOptions": config_options()}})
     elif method == "session/prompt":
         text = "".join(block.get("text", "") for block in params.get("prompt") or [])
         turn = state["turn"]

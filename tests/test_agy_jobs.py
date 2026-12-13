@@ -135,6 +135,52 @@ def test_unknown_model_or_level_fails_the_start_with_the_choices(agy):
     view = start("hi", model="gemini-pro-orchestrator")  # A model without thinking levels.
     agy.settle(view["job"])
     assert api.status(view["job"])["effective"]["effort"] is None
+    with pytest.raises(api.ApiError, match="offers no `thought_level` setting"):
+        start("hi", model="gemini-pro-orchestrator", effort="high")
+
+
+def test_transient_missing_model_config_option_recovers(agy, monkeypatch):
+    # 1. `session/new` returns only `mode`; setting `mode` refreshes full configOptions.
+    monkeypatch.setenv("FAKE_AGY_OMIT_MODEL_CONFIG", "mode_only")
+    view = start("hi", model="gemini-4-carbon", effort="low", mode="plan")
+    agy.settle(view["job"])
+    assert api.status(view["job"])["effective"] == {"model": "gemini-4-carbon", "effort": "low", "mode": "plan"}
+
+    # 2. `session/new` and `set_config_option(mode)` omit `model`, then async `config_option_update` arrives.
+    monkeypatch.setenv("FAKE_AGY_OMIT_MODEL_CONFIG", "delayed")
+    delayed = start("hi", model="gemini-4-neon", effort="xhigh")
+    agy.settle(delayed["job"])
+    assert api.status(delayed["job"])["effective"] == {"model": "gemini-4-neon", "effort": "xhigh", "mode": "auto"}
+
+    # 3. `session/new` omits `configOptions` completely (no update arrives); falls back to set_config_option directly.
+    monkeypatch.setenv("FAKE_AGY_OMIT_MODEL_CONFIG", "empty")
+    direct = start("hi", model="claude-sonnet-5-5-max")
+    agy.settle(direct["job"])
+    assert api.status(direct["job"])["effective"] == {"model": "claude-sonnet-5-5", "effort": "max", "mode": "auto"}
+    with pytest.raises(api.ApiError, match="Unknown model ID: gpt-9"):
+        start("hi", model="gpt-9")
+
+
+def test_discard_replay_preserves_config_option_update():
+    import queue
+    w = worker.Worker.__new__(worker.Worker)
+    w.options = {}
+
+    class _FakeAcp:
+        def __init__(self):
+            self.incoming: queue.Queue = queue.Queue()
+
+    w.acp = _FakeAcp()  # type: ignore[assignment]
+    w.acp.incoming.put({"method": "session/update", "params": {"update": {"sessionUpdate": "user_message_chunk"}}})
+    w.acp.incoming.put({"method": "session/update", "params": {"update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [{"id": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon"}]}],
+    }}})
+    w.acp.incoming.put({"method": "session/request_permission", "id": 7, "params": {}})
+    w.discard_replay()
+    assert "model" in w.options and w.options["model"]["currentValue"] == "gemini-4-neon"
+    assert w.acp.incoming.get_nowait()["id"] == 7
+    assert w.acp.incoming.empty()
 
 
 def test_send_checks_settings_against_the_jobs_model(agy):
