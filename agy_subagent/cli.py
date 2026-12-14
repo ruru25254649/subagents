@@ -24,12 +24,15 @@ class AgyCli(Cli):
     def add_start_options(self, start: argparse.ArgumentParser) -> None:
         start.add_argument("--model", help="agy model, e.g. gemini-4-neon or gemini-4-neon-high (see models)")
         start.add_argument("--effort", choices=EFFORTS, help="thinking level; which ones a model takes: models")
-        start.add_argument("--mode", choices=api.MODES, default=DEFAULT_MODE,
-                           help=f"agy execution mode (default: {DEFAULT_MODE}: edits and safe commands without asking)")
+        start.add_argument("--mode", choices=api.MODES,
+                           help=f"agy execution mode (default: {DEFAULT_MODE}, edits and safe commands without asking, "
+                                "where agy offers it; else agy's own)")
+        start.add_argument("--compact-limit", help="auto-compact threshold in tokens, e.g. 400k: the context is "
+                                                     "compacted before the next turn once it passes this")
 
     def start_options(self, arguments: argparse.Namespace) -> dict:
         return {"model": arguments.model, "effort": arguments.effort, "mode": arguments.mode,
-                "instructions": arguments.instructions}
+                "instructions": arguments.instructions, "compact_limit": arguments.compact_limit}
 
     def add_send_options(self, send: argparse.ArgumentParser) -> None:
         send.add_argument("--model", help="switch the job to this agy model from this message on")

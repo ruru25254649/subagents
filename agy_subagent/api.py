@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import subprocess
 
-from subagent_core.api import Api, ApiError, check_meta
+from subagent_core.api import Api, ApiError, check_meta, parse_tokens
 
 from . import memory
 from .acp import AcpError, agy_executable
 from .store import Job
-from .worker import DEFAULT_MODE, EFFORTS, LEVEL_ORDER, split_model
+from .worker import EFFORTS, LEVEL_ORDER, split_model
 
 MODES = ("default", "accept-edits", "auto", "plan")
 
@@ -47,6 +47,7 @@ class AgyApi(Api):
         self, prompt: str, *, memory_choice: str | None, cwd: str | None = None, model: str | None = None,
         effort: str | None = None, mode: str | None = None, memory_workspace: str | None = None,
         memory_mode: str | None = None, approvals: str = "decline", instructions: str | None = None,
+        compact_limit: object = None,
         name: str | None = None, parent: str | None = None, host: str | None = None, linger: float = 300,
         turn_timeout: float = 0, push_commentary: bool = False, ready_timeout: float = 60,
         meta: dict | None = None, parent_provisional: str | None = None,
@@ -62,8 +63,9 @@ class AgyApi(Api):
             raise ApiError(str(exc)) from exc
         if effort and effort not in EFFORTS:
             raise ApiError(f"effort must be one of {', '.join(EFFORTS)}")
-        mode = mode or DEFAULT_MODE
-        if mode not in MODES:
+        # No mode: auto where agy offers it, else the mode agy gives the session (the worker decides).
+        mode = mode or None
+        if mode is not None and mode not in MODES:
             raise ApiError(f"mode must be one of {', '.join(MODES)}")
         if approvals not in ("decline", "ask"):
             raise ApiError("approvals must be `decline` or `ask`")
@@ -72,7 +74,7 @@ class AgyApi(Api):
             "cwd": str(directory), "agy_bin": agy_bin, "model": model, "effort": effort, "mode": mode,
             "memory_choice": str(memory_choice).strip(), "memory": selection, "approvals": approvals,
             "instructions": instructions, "linger": float(linger), "turn_timeout": float(turn_timeout),
-            "push_commentary": bool(push_commentary),
+            "push_commentary": bool(push_commentary), "compact_limit": parse_tokens(compact_limit),
         }
         return self._launch(prompt, spec, name=name, parent=parent, host=host, ready_timeout=ready_timeout,
                             starting="memory preparation or agy startup", parent_provisional=parent_provisional, meta=meta)

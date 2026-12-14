@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import subprocess
 import sys
 import time
@@ -48,6 +49,24 @@ def check_meta(meta: object) -> dict[str, str]:
         if len(key) > META_TEXT or len(value) > META_TEXT:
             raise ApiError(f"meta {key[:40]!r} is longer than {META_TEXT} characters")
     return dict(meta)
+
+
+def parse_tokens(value: object) -> int | None:
+    """`400000`, `400k` or `1.2m` as a token count: a subagent's auto-compact threshold."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ApiError(f"not a token count: {value!r}")
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", str(value))
+        if not match:
+            raise ApiError(f"not a token count: {value!r} (use e.g. 400000 or 400k)")
+        number = float(match.group(1)) * {"": 1, "k": 1e3, "m": 1e6}[match.group(2).lower()]
+    if number < 1000:
+        raise ApiError(f"auto-compact limit {value!r} is below 1000 tokens")
+    return int(number)
 
 
 def meta_pairs(pairs: list[str] | None) -> dict[str, str]:

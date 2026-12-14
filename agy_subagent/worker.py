@@ -8,12 +8,16 @@ Events marked `push` are the ones the parent agent is told about without asking.
 There is no shared broker: a worker serves exactly one job, exits after the job has been idle
 for its linger time, and leaves a resumable agy conversation behind.
 
-agy specifics relied on (agy 1.5.25, ACP v1):
+agy specifics relied on (agy 1.5.25 to 1.5.30, ACP v1):
 - a `session/prompt` sent while a turn runs joins that turn: agy ends the earlier request with
   `end_turn` and carries on with the new message, so a turn lasts until no prompt is in flight;
 - `session/new` takes `mcpServers` (the job's `notify_parent` server) and
   `_meta.antigravity.systemPrompt.append` (the subagent note; memory never goes there);
-- model, thinking level and mode are session config options (`session/set_config_option`).
+- model, thinking level and mode are session config options (`session/set_config_option`); `auto` is
+  offered only where agy's terminal sandbox works, and a new session starts in `default`;
+- no ACP setting (and not `AGY_CLI_AUTO_COMPACT_OVERRIDE`, which the CLI honours) sets agy's
+  auto-compact threshold, so a job's `compact_limit` is kept here: past it, the worker sends
+  `/compact` before the next turn.
 """
 from __future__ import annotations
 
@@ -44,6 +48,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 LEVEL_ORDER = ("minimal", *EFFORTS)
 DEFAULT_MODE = "auto"
+# A drop in context this large within a turn that sent no `/compact` is agy compacting by itself.
+OWN_COMPACTION_FROM = 20000
 
 SUBAGENT_NOTE = """# You are a subagent
 
@@ -136,6 +142,9 @@ class Worker:
         self.effective: dict[str, object] = dict(self.record.get("effective") or {})
         self.turn_number = int(self.record.get("turns") or 0)
         self.turn_kind: str | None = None  # "turn" or "compact" while one runs
+        self.compact_auto = False  # the running compaction was started by compact_limit
+        self.auto_compacted_after = self.record.get("auto_compacted_after")  # the turn the last such one followed
+        self.after_own_compaction = False  # the next context size may still be our /compact's
         self.turn_started = 0.0
         self.in_flight: set[int] = set()
         self.stop_reason: str | None = None
@@ -225,11 +234,24 @@ class Worker:
         self.options = _options(result.get("configOptions"))
         self.fallback_models = _models_from_legacy(result.get("models"))
         self.drain_config_updates()
-        self.configure(spec.get("model"), spec.get("effort"), spec.get("mode"))
+        self.configure(spec.get("model"), spec.get("effort"), self.start_mode())
         # The first message is already queued; do not report a moment of idleness before it starts.
         status = "running" if self.job.has_commands() else "idle"
         self.job.update(status=status, session=self.session, effective=self.effective, pid=os.getpid(), error=None)
         self.job.append_event(kind, session=self.session, **{k: v for k, v in self.effective.items() if v})
+
+    def start_mode(self) -> str | None:
+        """The mode to set: the one asked for, else auto where agy offers it, else none (agy's own)."""
+        if self.spec.get("mode"):
+            return str(self.spec["mode"])
+        offered = _values(self.options.get("mode"))
+        if not offered or DEFAULT_MODE in offered:
+            return DEFAULT_MODE
+        current = self.options["mode"].get("currentValue")
+        self.job.append_event("warning", message=(
+            f"agy does not offer {DEFAULT_MODE} mode here (it needs agy's terminal sandbox); the job runs in agy's "
+            f"{current} mode, under your agy permission settings"))
+        return None
 
     def take_options(self, config_options: object) -> None:
         """agy's current settings, from an update or a reply; an empty list changes nothing."""
@@ -311,6 +333,8 @@ class Worker:
                 scope = ""
                 if config_id == "thought_level" and self.options.get("model"):
                     scope = f" for model {self.options['model'].get('currentValue')}"
+                if config_id == "mode" and value == "auto":
+                    scope = " here: it needs agy's terminal sandbox"
                 raise Stop("failed", f"{what} {value!r} is not offered by agy{scope}. Available: {', '.join(values)}")
         try:
             result = self.acp.request("session/set_config_option",
@@ -345,6 +369,8 @@ class Worker:
             option = self.options.get(config_id)
             self.effective[key] = option.get("currentValue") if option is not None else None
             offered[key] = _values(option)
+        if self.spec.get("compact_limit"):
+            self.effective["compact_limit"] = self.spec["compact_limit"]
         # What `send` may ask for next: the job's model list and its current model's levels.
         self.job.update(effective=self.effective, offered=offered)
 
@@ -354,7 +380,19 @@ class Worker:
         assert self.acp is not None and self.session
         return self.acp.start("session/prompt", {"sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
 
-    def begin_turn(self, command: dict, kind: str = "turn") -> None:
+    def compact_due(self) -> bool:
+        """Past the job's compact_limit, with no automatic compaction since the last turn."""
+        limit, used = self.spec.get("compact_limit"), self.usage.get("context_tokens")
+        return (bool(limit) and isinstance(used, int) and used >= int(limit)
+                and self.auto_compacted_after != self.turn_number)
+
+    def compact_first(self) -> None:
+        """Compact before the waiting turn, as agy itself would past its threshold."""
+        self.auto_compacted_after = self.turn_number
+        self.job.update(auto_compacted_after=self.turn_number)
+        self.begin_turn({}, kind="compact", auto=True)
+
+    def begin_turn(self, command: dict, kind: str = "turn", auto: bool = False) -> None:
         if command.get("model") or command.get("effort"):
             try:
                 self.configure(command.get("model"), command.get("effort"), None)
@@ -372,11 +410,16 @@ class Worker:
         self.stop_reason = self.turn_error = None
         self.interrupting = False
         self.turn_kind = kind
+        self.compact_auto = auto
         self.in_flight = {self.prompt("/compact" if kind == "compact" else str(command.get("prompt") or ""))}
         self.turn_started = time.monotonic()
         if kind == "compact":
             self.job.update(status="running")
-            self.job.append_event("compacting")
+            if auto:
+                self.job.append_event("compacting", auto=True, context_tokens=self.usage.get("context_tokens"),
+                                      limit=self.spec.get("compact_limit"))
+            else:
+                self.job.append_event("compacting")
             return
         self.turn_number += 1
         self.job.update(status="running", turns=self.turn_number)
@@ -438,9 +481,11 @@ class Worker:
         self.idle_since = time.monotonic()
         next_status = "running" if self.queue else "idle"
         if kind == "compact":
+            self.after_own_compaction = True
             self.job.update(status=next_status, usage=self.usage)
+            # No context size: agy reports the compacted one only with the next model call.
             self.job.append_event("compacted", status=status, error=self.turn_error,
-                                  context_tokens=self.usage.get("context_tokens"))
+                                  **({"auto": True} if self.compact_auto else {}))
             return
         text = self.segments[-1] if self.segments else ""
         path = self.job.dir / "turns" / f"{self.turn_number}.md"
@@ -520,7 +565,15 @@ class Worker:
                 self.job.append_event("tool_failed", turn=self.turn_number, title=title)
         elif kind == "usage_update":
             if isinstance(update.get("used"), int):
-                self.usage["context_tokens"] = update["used"]
+                before, used = self.usage.get("context_tokens"), update["used"]
+                ours = self.turn_kind == "compact" or self.after_own_compaction
+                if self.turn_kind != "compact":
+                    self.after_own_compaction = False
+                if (not ours and self.turn_kind == "turn" and isinstance(before, int)
+                        and before >= OWN_COMPACTION_FROM and used < before // 2):
+                    self.job.append_event("compacted", by="agy", turn=self.turn_number, context_tokens=used,
+                                          before=before)
+                self.usage["context_tokens"] = used
             if isinstance(update.get("size"), int):
                 self.usage["context_window"] = update["size"]
         elif kind == "plan":
@@ -587,7 +640,10 @@ class Worker:
     def command(self, command: dict) -> None:
         kind = command.get("type")
         if kind == "turn":
-            if self.turn_kind is None:
+            if self.turn_kind is None and self.compact_due():
+                self.queue.append(command)
+                self.compact_first()
+            elif self.turn_kind is None:
                 self.begin_turn(command)
             elif command.get("queue") or self.turn_kind == "compact":
                 self.queue.append(command)
@@ -642,7 +698,10 @@ class Worker:
         if self.stop_requested:
             raise Stop(self.stop_requested)
         if self.queue:
-            self.begin_turn(self.queue.pop(0))
+            if self.compact_due():
+                self.compact_first()
+            else:
+                self.begin_turn(self.queue.pop(0))
             return
         if now - self.idle_since > float(self.spec.get("linger") or 300) and not self.job.has_commands():
             raise Stop("detached")

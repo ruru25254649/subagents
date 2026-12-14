@@ -1,6 +1,6 @@
 ---
 name: agy-subagent
-description: Delegate a task to Antigravity (agy) running as a background subagent, with the workspace memory you choose for it and an agy model. Use when the user asks for agy, Antigravity, a Gemini subagent or an agy subagent, or wants a second implementation, review or investigation done by agy. If you are agy yourself, use your own invoke_subagent unless the subagent needs a particular agy model or thinking level, its own execution mode or approval handling, or a memory profile you cannot give it.
+description: Delegate a task to Antigravity (agy) running as a background subagent, with the workspace memory you choose for it and an agy model. Use when the user asks for agy, Antigravity, a Gemini subagent or an agy subagent, or wants a second implementation, review or investigation done by agy. If you are agy yourself, use your own invoke_subagent unless the subagent needs a particular agy model or thinking level, its own execution mode, approval handling or auto-compact threshold, or a memory profile you cannot give it.
 ---
 
 # agy as a subagent
@@ -16,8 +16,8 @@ once inside this session, takes a model tier (`Model`) and an isolated workspace
 and, if you were started by magy, a memory profile (a first prompt line
 `Memory-Profile: <profile>`). Use `agy_start` only when the subagent needs what
 `invoke_subagent` cannot give: a particular agy model or thinking level, its own execution mode
-(`plan`, `accept-edits`, `default`) or approval handling, or a workspace memory profile when you
-were not started by magy.
+(`plan`, `accept-edits`, `default`), approval handling or auto-compact threshold, or a workspace
+memory profile when you were not started by magy.
 
 Any other agent: use it when the user asks for agy, or when a second implementation, review or
 investigation by another model helps.
@@ -36,7 +36,10 @@ Set these only when the user asked for them or the task needs them:
 
 - `model`, `effort`: omit them for agy's default model and that model's default effort. Each
   model takes its own set of efforts (some none): `agy_models` lists them.
-- `mode`: `auto` unless you choose `plan`, `accept-edits` or `default`.
+- `mode`: `auto` unless you choose `plan`, `accept-edits` or `default`. Where agy offers no
+  `auto` (it needs agy's terminal sandbox), a job given no mode runs in agy's own instead.
+- `compact_limit`: an auto-compact threshold in tokens, e.g. `400k`: past it, the job is
+  compacted before its next turn. Omit it for agy's own threshold.
 - `approvals`: `decline` (the default) declines what agy would ask permission for; `ask` sends
   you the request, which you answer with `agy_answer`.
 - `cwd`, `instructions`, `meta` (your own labels, shown by `agy_status` as given).

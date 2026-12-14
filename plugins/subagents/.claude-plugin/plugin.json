@@ -1,5 +1,5 @@
 {
   "name": "subagents",
   "description": "Run OpenAI Codex and Antigravity (agy) as background subagents, each with the account, model and workspace memory you choose for it, and hear what they push back without waiting for them.",
-  "version": "0.10.1"
+  "version": "0.11.0"
 }

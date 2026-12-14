@@ -13,6 +13,11 @@ can resume them. The prompt text selects behaviour:
     CRASH           exit in the middle of the turn
     MEMORY          answer with the memory environment agy was started with
     TOOLS           say something, run a tool, then give the final answer
+    BIG             add 60000 tokens to the context
+    SHRINK          compact by itself in the middle of the turn (the context drops to a quarter)
+
+The context grows by 1200 tokens a prompt; `/compact` brings it down to 3000. With FAKE_AGY_NO_AUTO
+set, `auto` is not among the modes (agy without its terminal sandbox).
 
 With MEM_AGY_HOOKS=1 and MEM_PROFILE set, the first prompt writes the transcript header that
 memory-framework's PreInvocation hook would have injected (unless FAKE_AGY_NO_INJECT is set).
@@ -32,7 +37,7 @@ MODELS = ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5", "gemini-pro-o
 LEVELS = {"gemini-4-neon": (["low", "medium", "high", "xhigh"], "high"), "gemini-4-carbon": (["low", "medium", "high"], "high"),
           "claude-sonnet-5-5": (["low", "medium", "high", "max"], "medium"), "gemini-pro-orchestrator": ([], None)}
 out_lock = threading.Lock()
-state = {"session": None, "turn": None, "next": 1000, "replies": {}, "servers": [], "config": {}}
+state = {"session": None, "turn": None, "next": 1000, "replies": {}, "servers": [], "config": {}, "context": 0}
 
 
 def log(entry):
@@ -76,7 +81,8 @@ def config_options():
         options.append({"id": "thought_level", "type": "select", "currentValue": current.get("thought_level") or default,
                         "options": [{"value": v, "name": v} for v in levels]})
     options.append({"id": "mode", "type": "select", "currentValue": current.get("mode", "default"),
-                    "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "auto", "plan")]})
+                    "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "auto", "plan")
+                                if v != "auto" or not os.environ.get("FAKE_AGY_NO_AUTO")]})
     return options
 
 
@@ -86,7 +92,8 @@ def session_file(session):
 
 def save():
     SESSIONS.mkdir(parents=True, exist_ok=True)
-    session_file(state["session"]).write_text(json.dumps({"history": state["history"], "config": state["config"]}))
+    session_file(state["session"]).write_text(json.dumps({"history": state["history"], "config": state["config"],
+                                                       "context": state["context"]}))
 
 
 def call_notify(text):
@@ -128,7 +135,13 @@ def run_turn(turn):
     save()
     if len(state["history"]) == 1:
         write_transcript()
-    update("usage_update", used=1200 * len(state["history"]), size=1000000)
+    state["context"] = 3000 if prompt == "/compact" else state["context"] + 1200 + (60000 if "BIG" in prompt else 0)
+    save()
+    update("usage_update", used=state["context"], size=1000000)
+    if "SHRINK" in prompt:
+        state["context"] //= 4
+        save()
+        update("usage_update", used=state["context"], size=1000000)
     final = f"echo: {prompt}"
     stop = "end_turn"
     if prompt == "/compact":
@@ -188,7 +201,7 @@ def handle(message):
     elif method in ("session/new", "session/resume", "session/load"):
         if method == "session/new":
             state["session"] = f"s{os.getpid()}{int(time.time() * 1000) % 100000}"
-            state["history"] = []
+            state["history"], state["context"] = [], 0
         else:
             path = session_file(params["sessionId"])
             if not path.exists():
@@ -196,6 +209,7 @@ def handle(message):
                 return
             saved = json.loads(path.read_text())
             state["session"], state["history"], state["config"] = params["sessionId"], saved["history"], saved["config"]
+            state["context"] = saved.get("context", 1200 * len(saved["history"]))
             if method == "session/load":
                 for old in state["history"]:
                     update("user_message_chunk", content={"type": "text", "text": old})

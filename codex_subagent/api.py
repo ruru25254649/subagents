@@ -10,7 +10,7 @@ import os
 import re
 from pathlib import Path
 
-from subagent_core.api import Api, ApiError, check_meta
+from subagent_core.api import Api, ApiError, check_meta, parse_tokens
 
 from . import homes, memory
 from .appserver import AppServer, AppServerError, codex_executable
@@ -44,24 +44,6 @@ def service_tier_param(choice: str | None, config: dict | None) -> str | None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", choice):
         raise ApiError(f"not a service tier: {choice!r}")
     return choice
-
-
-def parse_tokens(value: object) -> int | None:
-    """`400000`, `400k` or `1.2m` as a token count."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise ApiError(f"not a token count: {value!r}")
-    if isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", str(value))
-        if not match:
-            raise ApiError(f"not a token count: {value!r} (use e.g. 400000 or 400k)")
-        number = float(match.group(1)) * {"": 1, "k": 1e3, "m": 1e6}[match.group(2).lower()]
-    if number < 1000:
-        raise ApiError(f"auto-compact limit {value!r} is below 1000 tokens")
-    return int(number)
 
 
 # -- views -----------------------------------------------------------------------

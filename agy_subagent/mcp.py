@@ -35,7 +35,8 @@ class AgyMcp(McpServer):
         "session, takes a model tier (Model) and an isolated workspace (Workspace) and, if you were started by "
         "magy, a memory profile (a first prompt line `Memory-Profile: <profile>`). Use agy_start only when the "
         "subagent needs what invoke_subagent cannot give: a particular agy model or thinking level, its own "
-        "execution mode or approval handling, or a memory profile while you were not started by magy."
+        "execution mode, approval handling or auto-compact threshold, or a memory profile while you were not "
+        "started by magy."
     )}
 
     @classmethod
@@ -46,7 +47,11 @@ class AgyMcp(McpServer):
                        "description": "Thinking level. Which ones a model takes: agy_models. Default: the model's own."},
             "mode": {"type": "string", "enum": list(api.MODES), "description": (
                 f"agy execution mode. Default: {DEFAULT_MODE} (edits and safe commands without asking, irreversible "
-                "actions need approval); plan to have it plan first; default to ask per agy's permission settings.")},
+                "actions need approval) where agy offers it (it needs agy's terminal sandbox), else agy's own; plan "
+                "to have it plan first; default to ask per agy's permission settings.")},
+            "compact_limit": {"type": ["integer", "string"], "description": (
+                "Auto-compact threshold in tokens, e.g. 400000 or \"400k\": once the context passes it, the job is "
+                "compacted before its next turn. Default: agy's own.")},
         }
 
     @classmethod
@@ -66,7 +71,7 @@ class AgyMcp(McpServer):
             a["prompt"], memory_choice=a.get("memory"), cwd=a.get("cwd"), model=a.get("model"),
             effort=a.get("effort"), mode=a.get("mode"), memory_workspace=a.get("memory_workspace"),
             memory_mode=a.get("memory_mode"), approvals=a.get("approvals") or "decline",
-            instructions=a.get("instructions"), name=a.get("name"),
+            instructions=a.get("instructions"), name=a.get("name"), compact_limit=a.get("compact_limit"),
             turn_timeout=float(a.get("turn_timeout") or 0), **launch,
         )
 

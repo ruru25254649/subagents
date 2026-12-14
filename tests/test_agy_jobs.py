@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agy_subagent import api, store, worker
+from agy_subagent import api, fmt, store, worker
 
 
 def start(prompt: str, **options):
@@ -252,6 +252,76 @@ def test_compact_sends_the_compact_command(agy):
     prompts = [r["params"]["prompt"][0]["text"] for r in agy.requests("session/prompt")]
     assert prompts == ["first", "/compact"]
     assert store.Job(view["job"]).read()["turns"] == 1
+
+
+def prompts_sent(agy) -> list[str]:
+    return [r["params"]["prompt"][0]["text"] for r in agy.requests("session/prompt")]
+
+
+def next_turn(agy, job_id: str, prompt: str) -> dict:
+    api.send(job_id, prompt)
+    [event] = agy.pushes(job_id)
+    agy.settle(job_id)
+    return event
+
+
+def test_compact_limit_compacts_before_the_next_turn_once_the_context_passes_it(agy):
+    view = start("BIG first", compact_limit="10k")
+    agy.pushes(view["job"])
+    agy.settle(view["job"])
+    # Past the limit (61200), but nothing is compacted until another turn is asked for.
+    assert prompts_sent(agy) == ["BIG first"]
+    assert "auto-compact at 10000 tokens" in fmt.job_text(api.status(view["job"]))
+    assert next_turn(agy, view["job"], "second")["final"] == "echo: second"
+    next_turn(agy, view["job"], "third")  # 3000 + 1200 after the compaction: under the limit.
+    assert prompts_sent(agy) == ["BIG first", "/compact", "second", "third"]
+    events = api.events(view["job"])["events"]
+    [compacting] = [e for e in events if e["type"] == "compacting"]
+    assert compacting["auto"] is True and compacting["context_tokens"] == 61200 and compacting["limit"] == 10000
+    [compacted] = [e for e in events if e["type"] == "compacted"]  # Our own, not counted again as agy's.
+    assert compacted["auto"] is True and compacted["status"] == "completed"
+    record = store.Job(view["job"]).read()
+    assert record["turns"] == 3 and record["live"]["compacts"] == 1
+
+
+def test_compact_limit_compacts_at_most_once_between_two_turns(agy):
+    view = start("first", compact_limit=1000)  # Even a compacted context (3000) stays past it.
+    agy.pushes(view["job"])
+    agy.settle(view["job"])
+    next_turn(agy, view["job"], "second")
+    assert prompts_sent(agy) == ["first", "/compact", "second"]
+
+
+def test_compact_limit_below_a_thousand_tokens_is_refused(agy):
+    with pytest.raises(api.ApiError, match="below 1000 tokens"):
+        start("hi", compact_limit="0.5k")
+
+
+def test_agy_compacting_by_itself_is_counted(agy):
+    view = start("BIG first")
+    agy.pushes(view["job"])
+    agy.settle(view["job"])
+    next_turn(agy, view["job"], "SHRINK now")
+    [event] = [e for e in api.events(view["job"])["events"] if e["type"] == "compacted"]
+    assert event["by"] == "agy" and event["before"] == 62400 and event["context_tokens"] == 15600
+    assert store.Job(view["job"]).read()["live"]["compacts"] == 1
+
+
+def test_without_auto_a_job_given_no_mode_runs_in_the_mode_agy_gives_it(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_NO_AUTO", "1")
+    view = start("hello")
+    [event] = agy.pushes(view["job"])
+    assert event["type"] == "turn_completed" and event["status"] == "completed"
+    assert [r for r in agy.requests("session/set_config_option") if r["params"]["configId"] == "mode"] == []
+    assert api.status(view["job"])["effective"]["mode"] == "default"
+    [warning] = [e for e in api.events(view["job"])["events"] if e["type"] == "warning"]
+    assert "terminal sandbox" in warning["message"] and "default mode" in warning["message"]
+
+
+def test_auto_asked_for_fails_where_agy_does_not_offer_it(agy, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_NO_AUTO", "1")
+    with pytest.raises(api.ApiError, match="'auto' is not offered by agy here: it needs agy's terminal sandbox"):
+        start("hello", mode="auto")
 
 
 def test_stop_ends_a_worker_whose_turn_ignores_the_cancel(agy):

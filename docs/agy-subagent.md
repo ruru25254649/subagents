@@ -10,7 +10,8 @@ Per subagent the parent chooses:
   workspace's [memory-framework](https://github.com/platelett/memory-framework) v4 store. There
   is no default: the parent decides;
 - the agy **model** and its **effort** (each model has its own set of thinking levels, some
-  none), and agy's execution **mode** (`auto` unless chosen).
+  none), agy's execution **mode** (`auto` unless chosen, where agy offers it) and an
+  **auto-compact threshold**.
 
 Underneath, every subagent is one session of its own `agy acp` process (Agent Client Protocol).
 Python 3.11+, standard library only.
@@ -18,10 +19,10 @@ Python 3.11+, standard library only.
 agy starts subagents of its own (`invoke_subagent`). They start at once inside the session, take
 a model tier (`flash_lite`, `flash`, `pro`) and an isolated workspace (`branch`, `share`) and,
 under magy, a memory profile (a first prompt line `Memory-Profile: <profile>`). But they have no
-thinking level, execution mode or approval setting, and permissions granted in the session apply
-to them too. An agy parent uses agy-subagent only for what those cannot do: a particular agy
-model or thinking level, its own execution mode or approval handling, or a memory profile when
-it was not started by magy. The plugin's skill and, under `mcp --host agy`, the server's
+thinking level, execution mode, approval setting or auto-compact threshold, and permissions
+granted in the session apply to them too. An agy parent uses agy-subagent only for what those
+cannot do: a particular agy model or thinking level, its own execution mode, approval handling
+or auto-compact threshold, or a memory profile when it was not started by magy. The plugin's skill and, under `mcp --host agy`, the server's
 instructions and the `agy_start` description tell the agent so.
 
 ## Install
@@ -88,7 +89,8 @@ One set of operations, exposed twice: as CLI commands, for scripts and people, a
 | `--memory M` | `inherit`, `none` or a profile id | required |
 | `--memory-workspace DIR`, `--memory-mode mainline\|readonly` | which store; memory mode | yours (`inherit`), else found from `--cwd`; yours, else `mainline` |
 | `--model M`, `--effort E` | an agy model (`gemini-4-neon`, or `gemini-4-neon-high` with the effort) and one of *that model's* efforts (`low`, `medium`, `high`, `xhigh`, `max`; `models` lists each model's set), checked against what agy offers the session | agy's default model and that model's default effort |
-| `--mode auto\|plan\|accept-edits\|default` | agy's execution mode: `auto` approves edits and safe commands and asks before irreversible actions | `auto` |
+| `--mode auto\|plan\|accept-edits\|default` | agy's execution mode: `auto` approves edits and safe commands and asks before irreversible actions. agy offers `auto` only where its terminal sandbox works; asked for elsewhere, the start fails | `auto` where agy offers it; else the mode agy gives the session (`default`: asks per your agy permission settings), with a warning in the journal |
+| `--compact-limit N` | auto-compact threshold in tokens (`400000`, `400k`, `1.2m`): once the context passes it, the job compacts before its next turn (see [Compaction](#compaction)) | agy's own threshold |
 | `--approvals decline\|ask` | what to do when agy asks for permission | `decline`; `ask` pushes the request to the parent |
 | `--cwd`, `--name`, `--instructions` | working directory, label, extra instructions (appended to agy's system prompt) | |
 | `--meta KEY=VALUE` (repeatable; MCP: a `meta` object) | your own labels for the job, kept and shown as given (see [The job record](#the-job-record)) | none |
@@ -274,6 +276,24 @@ A job is addressed by its ID or by the `--name` it was given.
 - After `--linger` seconds without a turn the worker exits. The conversation remains in agy;
   the next `send` starts a worker that resumes it (`session/resume`).
 
+### Compaction
+
+agy compacts a conversation by itself at a threshold of its own. ACP has no setting for it, and
+`agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`, which the agy CLI honours (checked with agy
+1.5.30: past a 40K override, `agy -p` compacts in the middle of the turn; `agy acp` did not
+within two turns at 62K). So the worker keeps `--compact-limit` itself, from the context size
+agy reports after each model call:
+
+- when a turn is asked for (`send`, or a queued message) and the context has passed the limit,
+  the worker first sends `/compact` (journal: `compacting` and `compacted` with `auto: true`),
+  then the message. The job stays `running` in between; the message waits, as one sent during
+  `compact` does;
+- at most once between two turns, so a limit below what a compacted conversation takes does
+  not compact over and over;
+- never in the middle of a turn: a long turn can take the context past the limit, and agy's
+  own threshold still applies there. A drop of the context to under half within a turn is
+  agy compacting by itself, journaled as `compacted` with `by: "agy"`.
+
 ## The job record
 
 `<state>/jobs/<job>/job.json` holds what `status --json` and `list --json` show. Two of its
@@ -289,7 +309,7 @@ fields are for tools outside the parent, such as a monitor that draws the tree o
 | `last_event_at` | time of the latest event (UTC, ISO 8601) |
 | `last_event` | its type and what it is about, one line of at most 100 characters |
 | `last_edge` | the same for the latest event between parent and subagent: `created`, `send`, `notify` or `turn_completed` |
-| `compacts` | context compactions so far |
+| `compacts` | context compactions so far: asked for (`compact`), automatic (`--compact-limit`) and agy's own |
 | `tool_calls` | `command` and `tool` events so far |
 
 A `live` change does not move `updated`, which tracks the job's own state. A job from an older
